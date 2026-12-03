@@ -1181,6 +1181,12 @@ body.plan-mode .md:not(.oth):hover,body.plan-mode .wac:hover,body.plan-mode .wsl
       <button onclick="stopDescMic()" style="margin-left:auto;background:none;border:none;font-size:15px;cursor:pointer;color:var(--or);line-height:1;">&#10005;</button>
     </div>
     <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:4px;">
+      <label style="margin:0;">📎 Documents</label>
+      <button type="button" onclick="document.getElementById('te-att-input').click()" style="font-family:inherit;font-size:11px;font-weight:800;background:var(--blbg);border:1.5px solid var(--blb);border-radius:8px;padding:3px 10px;cursor:pointer;color:var(--bl);">+ Ajouter</button>
+      <input type="file" id="te-att-input" multiple style="display:none" onchange="pfAttAddFromInput(this)">
+    </div>
+    <div id="te-att-list" style="margin-bottom:8px;"></div>
+    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:4px;">
       <label style="margin:0;">🔔 Rappels</label>
       <button type="button" onclick="addTeReminder()" style="font-family:inherit;font-size:11px;font-weight:800;background:var(--blbg);border:1.5px solid var(--blb);border-radius:8px;padding:3px 10px;cursor:pointer;color:var(--bl);">+ Ajouter</button>
     </div>
@@ -3177,7 +3183,7 @@ async function fetchGcal(){
     if(data&&data.items){
       gcal=data.items.map(function(e){
         var calId=e._calId||'primary';
-        return{id:e.id,recurringEventId:e.recurringEventId||null,title:e.summary||"(sans titre)",description:e.description||"",start:e.start.dateTime||e.start.date,end:e.end.dateTime||e.end.date,allDay:!e.start.dateTime,colorId:e.colorId||null,eventType:e.eventType||null,calendarId:calId,readOnly:e.organizer&&e.organizer.self===false&&e.guestsCanModify===false,extendedProperties:e.extendedProperties||null};
+        return{id:e.id,recurringEventId:e.recurringEventId||null,title:e.summary||"(sans titre)",description:e.description||"",start:e.start.dateTime||e.start.date,end:e.end.dateTime||e.end.date,allDay:!e.start.dateTime,colorId:e.colorId||null,eventType:e.eventType||null,calendarId:calId,readOnly:e.organizer&&e.organizer.self===false&&e.guestsCanModify===false,extendedProperties:e.extendedProperties||null,reminders:e.reminders||null};
       });
       /* Restaurer les métadonnées Planify depuis extendedProperties GCal */
       restoreMetaFromGcal(allItems);
@@ -5306,6 +5312,7 @@ function ttAiFile(input){
     ttAiGoIA(function(){
       var inp=document.getElementById('ia-input');if(inp)inp.value='';
       var finish=function(){
+        window._iaExtraAtt=texts.map(function(x){return {blob:x,name:x.name,type:x.type||'text/plain'};});
         var i2=document.getElementById('ia-input');
         if(i2){i2.value=PROMPT+(extra?'\n\n'+extra:'');iaResize(i2);}
         iaSend();
@@ -5802,6 +5809,7 @@ function buildTask(t){
     meta.appendChild(ttMetaChip('rec',TT_SVG.rec,REC_LABEL[t.recurrence]||'Récurrent'));
   }
   if((t.remind||0)>0)meta.appendChild(ttMetaChip('',TT_SVG.bell,'',fmtRemind(t.remind)));
+  if(t.att&&t.att.length)meta.appendChild(ttMetaChip('',null,'📎 '+t.att.length));
   if(t.list)meta.appendChild(ttMetaChip('pf-list',null,'#'+t.list));
   if(t.shopping&&t.shopping.items&&t.shopping.items.length){
     const bought=t.shopping.items.filter(i=>i.bought).length;
@@ -6205,14 +6213,14 @@ function scheduleNotif(task,gcalEvent){
       if(Notification.permission!=="granted")return;
       const label=fmtRemLabel(remMin);
       const body=remMin>0?label+" — "+fT(start):"Maintenant — "+fT(start);
-      const n=new Notification("📅 "+task.title,{body,tag:"task-"+task.id+"-r"+remMin,requireInteraction:false});
-      n.onclick=function(){window.focus();n.close();};
+      pfNotify("📅 "+task.title,{body:body,tag:"task-"+task.id+"-r"+remMin});
     },Math.max(delay,0));
     window._scNotifTimers[task.id].push(tm);
   });
 }
 
 function scheduleAllNotifs(){
+  setTimeout(function(){if(window.pfEnsureReminders)window.pfEnsureReminders();},2500);
   if(!("Notification" in window)||Notification.permission!=="granted")return;
   S.tasks.forEach(function(t){const ev=gcal.find(function(e){return e.id===t.id;});if(ev)scheduleNotif(t,ev);});
   seriesMasterSet().forEach(function(mid){const t=S.tasks.find(function(x){return x.id===mid;});if(!t)return;const nx=seriesNext(t);if(nx&&nx.ev)scheduleNotif(t,nx.ev);});
@@ -6238,14 +6246,192 @@ function scheduleRecapNotif(){
       var body=total+" élément(s) aujourd'hui";
       if(todayTasks.length)body+=", "+todayTasks.length+" tâche(s)";
       if(gcalToday.length)body+=", "+gcalToday.length+" rendez-vous";
-      var n=new Notification("📋 Planify — Récap du jour",{body,tag:"pfy-recap",icon:'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=='});
-      n.onclick=function(){window.focus();n.close();};
+      pfNotify("📋 Planify — Récap du jour",{body:body,tag:"pfy-recap"});
     }
     /* Replanifier pour le lendemain */
     scheduleRecapNotif();
   },delay);
 }
 
+
+/* ══ NOTIFICATIONS FIABLES ══
+   • pfNotify : passe par le service worker (obligatoire sur Android, plus fiable partout).
+   • pfEnsureReminders : garantit un rappel Google Agenda « au moment » sur TOUS les événements à venir.
+     C'est Google Agenda (serveur + appli du téléphone) qui sonne, même écran éteint / appli fermée. */
+function pfNotify(title,opts){
+  opts=Object.assign({vibrate:[200,100,200]},opts||{});
+  var fb=function(){try{var n=new Notification(title,opts);n.onclick=function(){window.focus();n.close();};}catch(e){}};
+  try{
+    if(navigator.serviceWorker&&navigator.serviceWorker.getRegistration){
+      navigator.serviceWorker.getRegistration().then(function(reg){
+        if(reg&&reg.showNotification)return reg.showNotification(title,opts);
+        fb();
+      }).catch(fb);
+      return;
+    }
+  }catch(e){}
+  fb();
+}
+document.addEventListener('visibilitychange',function(){
+  if(!document.hidden){try{scheduleAllNotifs();scheduleRecapNotif();}catch(e){}}
+});
+window.pfEnsureReminders=async function(){
+  if(!token||!navigator.onLine||!Array.isArray(gcal)||!gcal.length)return;
+  if(window._pfRemBusy||Date.now()-(window._pfRemLast||0)<90000)return;
+  window._pfRemBusy=true;window._pfRemLast=Date.now();
+  try{
+    var KEY='pfy_rem_try',tried={};
+    try{tried=JSON.parse(localStorage.getItem(KEY)||'{}')||{};}catch(e){}
+    var now=Date.now(),seen={},todo=[];
+    gcal.forEach(function(e){
+      if(e.calendarId!=='primary'||e.readOnly)return;
+      if(e.eventType&&e.eventType!=='default')return;
+      if(String(e.colorId)==='7')return;
+      var xp=e.extendedProperties&&e.extendedProperties.private;
+      if(xp&&xp.planify_inbox)return;
+      var mid=e.recurringEventId||e.id;
+      var tk=S.tasks.find(function(t){return t.id===e.id||t.id===mid;});
+      if(tk&&(tk.done||tk.archived))return;
+      if(e.allDay&&!tk)return;
+      if(!e.recurringEventId&&new Date(e.end||e.start).getTime()<now)return;
+      if(seen[mid]||(tried[mid]&&now-tried[mid]<6*3600000))return;
+      var r=e.reminders;
+      if(r&&r.useDefault===false&&(r.overrides||[]).some(function(o){return o.method==='popup'&&o.minutes===0;}))return;
+      seen[mid]=1;todo.push({id:mid,r:r});
+    });
+    if(!todo.length)return;
+    var cl=await calFetch('GET','/users/me/calendarList/primary');
+    var defs=(cl&&cl.defaultReminders)||[],n=0;
+    todo=todo.slice(0,30);
+    for(var i=0;i<todo.length;i++){
+      var it=todo[i];
+      var base=(it.r&&it.r.useDefault===false)?(it.r.overrides||[]):defs;
+      var ov=base.filter(function(o){return o&&o.method&&o.minutes!=null;}).map(function(o){return {method:o.method,minutes:o.minutes};});
+      ov.push({method:'popup',minutes:0});
+      if(ov.length>5)ov=ov.slice(-5);
+      var res=await calFetch('PATCH','/calendars/primary/events/'+encodeURIComponent(it.id),{reminders:{useDefault:false,overrides:ov}});
+      tried[it.id]=Date.now();
+      if(res&&res.id)n++;
+    }
+    Object.keys(tried).forEach(function(k){if(now-tried[k]>172800000)delete tried[k];});
+    try{localStorage.setItem(KEY,JSON.stringify(tried));}catch(e){}
+    if(n)toast('🔔 Rappel « au moment » ajouté à '+n+' événement'+(n>1?'s':''));
+  }catch(e){console.warn('pfEnsureReminders',e);}
+  finally{window._pfRemBusy=false;}
+};
+
+/* ══ DOCUMENTS JOINTS (photos / PDF / fichiers) — stockés sur l'appareil (IndexedDB) ══ */
+var _pfAttDb=null;
+function pfAttDb(){
+  if(_pfAttDb)return _pfAttDb;
+  _pfAttDb=new Promise(function(res,rej){
+    try{
+      var rq=indexedDB.open('pfy_att',1);
+      rq.onupgradeneeded=function(){rq.result.createObjectStore('f',{keyPath:'id'});};
+      rq.onsuccess=function(){res(rq.result);};
+      rq.onerror=function(){rej(rq.error);};
+    }catch(e){rej(e);}
+  });
+  _pfAttDb.catch(function(){_pfAttDb=null;});
+  return _pfAttDb;
+}
+function pfAttTx(mode,fn){
+  return pfAttDb().then(function(db){return new Promise(function(res,rej){
+    var tx=db.transaction('f',mode),r=fn(tx.objectStore('f'));
+    tx.oncomplete=function(){res(r&&r.result);};
+    tx.onerror=tx.onabort=function(){rej(tx.error);};
+  });});
+}
+function pfAttStore(items){
+  try{if(navigator.storage&&navigator.storage.persist)navigator.storage.persist();}catch(e){}
+  return Promise.all((items||[]).filter(function(x){return x&&x.blob;}).map(function(x){
+    var id='att_'+Date.now().toString(36)+Math.random().toString(36).slice(2,7);
+    var meta={id:id,name:x.name||'Document',type:x.type||x.blob.type||'application/octet-stream',size:x.blob.size||0};
+    return pfAttTx('readwrite',function(st){return st.put({id:id,blob:x.blob,name:meta.name,type:meta.type,ts:Date.now()});}).then(function(){return meta;});
+  }));
+}
+function pfAttGet(id){return pfAttTx('readonly',function(st){return st.get(id);});}
+function pfAttUsed(id){return S.tasks.some(function(t){return (t.att||[]).some(function(a){return a.id===id;});});}
+function pfAttPurge(id){if(pfAttUsed(id))return;pfAttTx('readwrite',function(st){return st.delete(id);}).catch(function(){});}
+function pfAttMerge(task,metas){
+  if(!task||!metas||!metas.length)return false;
+  task.att=task.att||[];var ch=false;
+  metas.forEach(function(m){if(!task.att.some(function(a){return a.id===m.id;})){task.att.push(m);ch=true;}});
+  return ch;
+}
+function pfB64Blob(b64,mt){
+  var bin=atob(b64),u=new Uint8Array(bin.length);
+  for(var i=0;i<bin.length;i++)u[i]=bin.charCodeAt(i);
+  return new Blob([u],{type:mt});
+}
+function pfAttName(f,mt){
+  var n=(f&&f.name)||'';
+  if(n&&!/^(image|photo|img_?\d*|capture)\.(jpe?g|png|heic|webp)$/i.test(n)){
+    if(mt==='image/jpeg'&&!/\.jpe?g$/i.test(n))n=n.replace(/\.[^.]+$/,'')+'.jpg';
+    return n;
+  }
+  var d=new Date(),p=function(x){return String(x).padStart(2,'0');};
+  var pdf=(mt==='application/pdf');
+  return (pdf?'Document ':'Photo ')+d.getFullYear()+'-'+p(d.getMonth()+1)+'-'+p(d.getDate())+' '+p(d.getHours())+'h'+p(d.getMinutes())+(pdf?'.pdf':'.jpg');
+}
+/* Rattache aux tâches créées/modifiées par l'IA les documents du dernier message (valable 45 min) */
+window.pfAttAttachCtx=function(task){
+  var c=window._iaCtx;
+  if(!c||Date.now()-c.ts>45*60000)return;
+  if(pfAttMerge(task,c.metas))lsSave();
+};
+function pfAttIcon(a){return /^image\//.test(a.type)?'🖼️':/pdf/.test(a.type)?'📄':'📎';}
+function pfAttSize(n){return n>=1048576?(n/1048576).toFixed(1)+' Mo':Math.max(1,Math.round(n/1024))+' Ko';}
+window.pfAttRender=function(){
+  var box=document.getElementById('te-att-list');if(!box)return;
+  var t=S.tasks.find(function(x){return x.id===_editTaskId;});
+  box.innerHTML='';
+  var list=(t&&t.att)||[];
+  if(!list.length){box.innerHTML='<div style="font-size:12px;color:var(--tx3);padding:2px 2px 4px;">Aucun document joint</div>';return;}
+  list.forEach(function(a){
+    var row=document.createElement('div');
+    row.style.cssText='display:flex;align-items:center;gap:8px;margin-bottom:5px;padding:7px 9px;background:var(--blbg);border:1.5px solid var(--blb);border-radius:9px;font-size:13px;font-weight:700;color:var(--tx);';
+    var nm=document.createElement('span');
+    nm.style.cssText='flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer;';
+    nm.textContent=pfAttIcon(a)+' '+a.name;nm.onclick=function(){pfAttOpen(a.id);};
+    var sz=document.createElement('span');sz.style.cssText='font-size:11px;font-weight:600;color:var(--tx3);';sz.textContent=pfAttSize(a.size||0);
+    var del=document.createElement('button');del.type='button';del.textContent='✕';
+    del.style.cssText='background:none;border:none;font-size:14px;cursor:pointer;color:var(--tx3);padding:2px 4px;';
+    del.onclick=function(){
+      if(!confirm('Retirer « '+a.name+' » ?'))return;
+      t.att=t.att.filter(function(x){return x.id!==a.id;});
+      lsSave();pfAttPurge(a.id);pfAttRender();renderTasks();
+    };
+    row.append(nm,sz,del);box.appendChild(row);
+  });
+};
+window.pfAttOpen=function(id){
+  pfAttGet(id).then(function(rec){
+    if(!rec||!rec.blob){toast('⚠️ Document introuvable sur cet appareil');return;}
+    var url=URL.createObjectURL(rec.blob);
+    if(/^image\//.test(rec.type)){
+      var ov=document.createElement('div');
+      ov.style.cssText='position:fixed;inset:0;z-index:99999;background:rgba(0,0,0,.88);display:flex;align-items:center;justify-content:center;padding:12px;';
+      ov.innerHTML='<img src="'+url+'" style="max-width:100%;max-height:100%;border-radius:8px;">';
+      ov.onclick=function(){ov.remove();URL.revokeObjectURL(url);};
+      document.body.appendChild(ov);return;
+    }
+    var a=document.createElement('a');a.href=url;a.target='_blank';a.rel='noopener';
+    if(!/pdf/.test(rec.type))a.download=rec.name||'document';
+    document.body.appendChild(a);a.click();a.remove();
+    setTimeout(function(){URL.revokeObjectURL(url);},60000);
+  }).catch(function(){toast('⚠️ Lecture du document impossible');});
+};
+window.pfAttAddFromInput=function(inp){
+  var files=Array.from(inp.files||[]);inp.value='';
+  if(!files.length)return;
+  var t=S.tasks.find(function(x){return x.id===_editTaskId;});
+  if(!t){toast('💾 Enregistre d’abord la tâche, puis ajoute le document');return;}
+  pfAttStore(files.map(function(x){return {blob:x,name:x.name,type:x.type};})).then(function(m){
+    pfAttMerge(t,m);lsSave();pfAttRender();renderTasks();
+    toast('📎 '+m.length+' document'+(m.length>1?'s':'')+' joint'+(m.length>1?'s':''));
+  }).catch(function(){toast('⚠️ Impossible d’enregistrer le document');});
+};
 
 /* ══ DICTÉE VOCALE — clic pour démarrer, clic pour arrêter ══ */
 (function(){
@@ -6649,6 +6835,7 @@ function openTaskEdit(tid){
     var rems=t.reminders&&t.reminders.length?t.reminders:[];
     rems.filter(function(r){return (r.min||0)>0;}).forEach(function(r){addReminderRow(remList,r.min);});
   }
+  pfAttRender();
   /* Compat: hidden input */
   const remSel2=document.getElementById("te-remind");
   if(remSel2)remSel2.value=String(t.remind||0);
@@ -7205,7 +7392,7 @@ function addShopItem(text){
     if(!msgs)return;
     msgs.innerHTML='';
     _msgs=[];
-    _images=[];
+    _images=[];window._iaCtx=null;window._iaExtraAtt=[];
     iaRestoreModelSelect();
     var isGemma=(_iaProvider==='gemma4_26b'||_iaProvider==='gemma4_31b')&&!iaWorkerOn();
     var welcomeText=isGemma
@@ -7249,7 +7436,7 @@ function addShopItem(text){
     files.forEach(function(f){
       var isPdf=(f.type==='application/pdf');
       var add=function(b64,mt,previewUrl){
-        var entry={base64:b64,mediaType:mt,previewUrl:previewUrl};
+        var entry={base64:b64,mediaType:mt,previewUrl:previewUrl,blob:pfB64Blob(b64,mt),name:pfAttName(f,mt)};
         _images.push(entry);
         var thumb=document.createElement('div');thumb.className='ia-img-thumb';
         if(previewUrl){var img=document.createElement('img');img.src=previewUrl;thumb.appendChild(img);}
@@ -7583,6 +7770,10 @@ function addShopItem(text){
     _images.forEach(function(img){uiParts.push(img.previewUrl?'<img src="'+img.previewUrl+'" style="max-width:180px;border-radius:8px;margin-top:4px;">':'📄 Document PDF');});
     if(text)uiParts.push(iaMarkdown(text));
     iaAppendUser(uiParts.join('<br>'));
+
+    /* Conserver les documents pour les joindre aux tâches/RDV créés */
+    var _att=_images.map(function(i){return {blob:i.blob,name:i.name,type:i.mediaType};}).concat(window._iaExtraAtt||[]);window._iaExtraAtt=[];
+    if(_att.length)pfAttStore(_att).then(function(m){window._iaCtx={metas:m,ts:Date.now()};}).catch(function(){});
 
     /* Réinitialiser inputs */
     _images=[];
@@ -8258,6 +8449,7 @@ function addShopItem(text){
         }
         if(t.timeStart)existing._pendingTS=t.timeStart;
         if(t.timeEnd)existing._pendingTE=t.timeEnd;
+        pfAttAttachCtx(existing);
         lsSave();renderTasks();
         /* Sync GCal */
         if(token){
@@ -8307,6 +8499,7 @@ function addShopItem(text){
     };
     if(t.shopping&&t.shopping.length)task.shopping={active:true,items:t.shopping.map(function(i){return {text:i.text,bought:!!i.bought};})};
     S.tasks.push(task);
+    pfAttAttachCtx(task);
     lsSave();
     renderTasks();
     /* Sync GCal si token disponible */
