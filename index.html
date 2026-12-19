@@ -1276,7 +1276,21 @@ function lsLoad(){
   try{const r=localStorage.getItem(LS_KEY);if(r)return JSON.parse(r);}catch(e){}
   return{tasks:[]};
 }
-function lsSave(){localStorage.setItem(LS_KEY,JSON.stringify(S));}
+var _pfDoneSnap=null;
+function pfDoneVal(t){return (t.done?1:0)+(t.archived?2:0);}
+function pfSnapSync(t){if(_pfDoneSnap&&t&&t.id)_pfDoneSnap[t.id]=pfDoneVal(t);}
+function pfDoneSnapInit(){_pfDoneSnap={};S.tasks.forEach(function(t){if(t&&t.id)_pfDoneSnap[t.id]=pfDoneVal(t);});}
+/* Horodate chaque coche/décoche : permet de savoir quel appareil a le dernier mot lors de la synchro */
+function pfStampDone(){
+  if(!_pfDoneSnap)return;
+  var now=Date.now();
+  S.tasks.forEach(function(t){
+    if(!t||!t.id)return;
+    var v=pfDoneVal(t),o=_pfDoneSnap[t.id];
+    if(o!==v){if(o!==undefined||v!==0)t._doneAt=now;_pfDoneSnap[t.id]=v;}
+  });
+}
+function lsSave(){try{pfStampDone();}catch(e){}localStorage.setItem(LS_KEY,JSON.stringify(S));}
 
 /* Purge du cache _colorSynced si valeur obsolète (anciens colorIds "8","9","10")
    Force une resync vers les valeurs actuelles "7" (paon=fait) et "6" (orange=à faire) */
@@ -1297,6 +1311,7 @@ function lsSave(){localStorage.setItem(LS_KEY,JSON.stringify(S));}
 })();
 
 let S=lsLoad(), gcal=[], token=null;
+setTimeout(pfDoneSnapInit,0);
 function fmtRemind(m){if(!m||m===0)return"Rappel";if(m>=10080)return"Rappel: "+(m/10080|0)+"sem";if(m>=1440)return"Rappel: "+(m/1440|0)+"j";if(m>=60)return"Rappel: "+(m/60|0)+"h";return"Rappel: "+m+"min";}
 let allCalendars=[], selectedCals=new Set(JSON.parse(localStorage.getItem('pfy_sel_cals')||'null')||[]);
 let curTab="todo", view="month";
@@ -1886,7 +1901,20 @@ function nextDueFromToday(baseDate,freq){
   return ds(cur);
 }
 function metaOf(id){return S.tasks.find(t=>t.id===id)||null;}
-function isDone(id){return metaOf(id)?.done||false;}
+/* Une tâche planifiée depuis la liste crée un événement d'agenda dont l'id diffère (t.gcalId) :
+   on relie les deux pour que la coche soit identique partout. */
+function pfLinkedMetas(id){
+  if(!id)return [];
+  var own=metaOf(id);
+  return S.tasks.filter(function(x){
+    if(!x||!x.id||x.id===id||isAuxTaskId(x.id))return false;
+    return x.gcalId===id||(own&&own.gcalId===x.id);
+  });
+}
+function isDone(id){
+  var m=metaOf(id);if(m&&m.done)return true;
+  return pfLinkedMetas(id).some(function(x){return x.done;});
+}
 function isArchived(id){return metaOf(id)?.archived||false;}
 /* Bleu = résolu (done), Orange = non résolu. Même règle pour archivés et événements Google. */
 /* forDate : si fourni, vérifie d'abord le cochage par-jour (événements multi-jours) */
@@ -2251,6 +2279,7 @@ function buildPlanifyMeta(taskId){
     v:1,
     done:t?!!t.done:false,
     archived:t?!!t.archived:false,
+    doneAt:t?(t._doneAt||0):0,
     desc:t?t.desc||"":"",
     remind:t?t.remind||0:0,
     reminders:t&&t.reminders?t.reminders:[],
@@ -2269,7 +2298,7 @@ function buildPlanifyMeta(taskId){
   /* Entrées __done__date pour occurrences récurrentes */
   const doneKeys=S.tasks
     .filter(x=>x.id.startsWith(taskId+"__done__"))
-    .map(x=>({id:x.id,done:!!x.done}));
+    .map(x=>({id:x.id,done:!!x.done,at:x._doneAt||0}));
   if(doneKeys.length)meta.doneKeys=doneKeys;
   return JSON.stringify(meta);
 }
@@ -2348,8 +2377,18 @@ function restoreMetaFromGcal(rawItems){
     }
     /* done et archived : on prend le MAX (true > false) entre local et GCal.
        Une tâche cochée ou archivée localement ne peut PAS être déscochée par GCal. */
-    if(meta.done&&!t.done){t.done=true;}
-    if(meta.archived&&!t.archived){t.archived=true;}
+    var gAt=+meta.doneAt||0,lAt=+t._doneAt||0;
+    if(gAt&&gAt>lAt){
+      /* L'autre appareil (ou Google Agenda) est plus récent : on applique coche ET décoche */
+      t.done=!!meta.done;t.archived=!!meta.archived;t._doneAt=gAt;pfSnapSync(t);
+    } else if(!gAt&&!lAt){
+      /* Anciennes données sans horodatage : règle historique (coché l'emporte) */
+      if(meta.done&&!t.done){t.done=true;}
+      if(meta.archived&&!t.archived){t.archived=true;}
+    }
+    /* sinon : la version locale est plus récente, on la garde (elle sera renvoyée à Google Agenda) */
+    /* Pièces jointes Google Drive rattachées à l'événement → visibles sur tous les appareils */
+    if(typeof pfAttFromGcal==='function'&&pfAttFromGcal(t,rawEv))changed=true;
     /* Les autres champs non-critiques sont mis à jour normalement */
     if(meta.desc){t.desc=meta.desc;}
     else if(!t.desc&&rawEv.description){
@@ -2371,8 +2410,11 @@ function restoreMetaFromGcal(rawItems){
     if(meta.doneKeys&&meta.doneKeys.length){
       meta.doneKeys.forEach(function(dk){
         const occ=S.tasks.find(x=>x.id===dk.id);
-        /* Même règle : on ne déscoche jamais une occurrence déjà cochée localement */
-        if(occ&&dk.done&&!occ.done)occ.done=true;
+        if(occ){
+          var oAt=+occ._doneAt||0,kAt=+dk.at||0;
+          if(kAt&&kAt>oAt){occ.done=!!dk.done;occ._doneAt=kAt;pfSnapSync(occ);}
+          else if(!kAt&&!oAt&&dk.done&&!occ.done)occ.done=true;
+        }
       });
     }
     changed=true;
@@ -3146,7 +3188,7 @@ async function fetchGcal(){
   try{
     var tMin=new Date();tMin.setFullYear(tMin.getFullYear()-2);
     var tMax=new Date();tMax.setMonth(tMax.getMonth()+6);
-    var params=new URLSearchParams({timeMin:tMin.toISOString(),timeMax:tMax.toISOString(),singleEvents:'true',orderBy:'startTime',maxResults:'2500'});
+    var params=new URLSearchParams({timeMin:tMin.toISOString(),timeMax:tMax.toISOString(),singleEvents:'true',orderBy:'startTime',maxResults:'2500',supportsAttachments:'true'});
     window._gcalWinEnd=ds(tMax);
     var seenIds=new Set();
     /* Toujours fetcher primary, plus les autres calendriers sélectionnés */
@@ -3183,13 +3225,15 @@ async function fetchGcal(){
     if(data&&data.items){
       gcal=data.items.map(function(e){
         var calId=e._calId||'primary';
-        return{id:e.id,recurringEventId:e.recurringEventId||null,title:e.summary||"(sans titre)",description:e.description||"",start:e.start.dateTime||e.start.date,end:e.end.dateTime||e.end.date,allDay:!e.start.dateTime,colorId:e.colorId||null,eventType:e.eventType||null,calendarId:calId,readOnly:e.organizer&&e.organizer.self===false&&e.guestsCanModify===false,extendedProperties:e.extendedProperties||null,reminders:e.reminders||null};
+        return{id:e.id,recurringEventId:e.recurringEventId||null,title:e.summary||"(sans titre)",description:e.description||"",start:e.start.dateTime||e.start.date,end:e.end.dateTime||e.end.date,allDay:!e.start.dateTime,colorId:e.colorId||null,eventType:e.eventType||null,calendarId:calId,readOnly:e.organizer&&e.organizer.self===false&&e.guestsCanModify===false,extendedProperties:e.extendedProperties||null,reminders:e.reminders||null,attachments:e.attachments||[]};
       });
       /* Restaurer les métadonnées Planify depuis extendedProperties GCal */
       restoreMetaFromGcal(allItems);
       reconcileSeries(allItems,fetchErrors.length===0);
       /* Recharger les notes Inbox depuis GCal */
       if(window.fetchInboxFromGcal)fetchInboxFromGcal();
+      if(window.pfCfgPull)pfCfgPull();
+      if(typeof pfDriveFlush==='function')setTimeout(function(){pfDriveFlush();},1500);
       /* ══ Import automatique GCal → Planify ══
          Tout événement GCal non-auxiliaire qui n'existe pas encore dans S.tasks
          est importé comme tâche Planify (_createdHere=true).
@@ -4777,6 +4821,7 @@ function toggleEvDone(gcalId){
   meta.done=!meta.done;
   if(!meta.done)meta.archived=false;
   meta._colorSynced=null;
+  pfLinkedMetas(gcalId).forEach(function(x){x.done=meta.done;if(!meta.done)x.archived=false;});
   lsSave();renderAg();renderTasks();
   if(token&&gcalId){
     /* 1. Couleur GCal : orange (6) = à faire, bleu/cyan (7) = fait */
@@ -5765,13 +5810,13 @@ function buildTask(t){
       t.done=!t.done;
       lsSave();renderTasks();
       if(token){
-        var simpleEv=gcal.find(function(e){return e.id===t.id;});
+        var simpleEv=gcal.find(function(e){return e.id===t.id;})||(t.gcalId?gcal.find(function(e){return e.id===t.gcalId;}):null);
         if(simpleEv&&simpleEv.eventType!=="birthday"&&simpleEv.eventType!=="fromGmail"&&!simpleEv.readOnly){
           var simpleColor=(t.done||t.archived)?"7":"6";
           var simpleMeta=buildPlanifyMeta(t.id);
           var simplePatch={colorId:simpleColor};
           if(simpleMeta)simplePatch.extendedProperties={private:{planify:simpleMeta}};
-          calFetch('PATCH','/calendars/'+encodeURIComponent(simpleEv.calendarId||'primary')+'/events/'+t.id,simplePatch)
+          calFetch('PATCH','/calendars/'+encodeURIComponent(simpleEv.calendarId||'primary')+'/events/'+simpleEv.id,simplePatch)
             .then(function(){simpleEv.colorId=simpleColor;t._colorSynced=simpleColor;lsSave();}).catch(function(){});
         }
       }
@@ -6377,8 +6422,8 @@ function pfAttName(f,mt){
 /* Rattache aux tâches créées/modifiées par l'IA les documents du dernier message (valable 45 min) */
 window.pfAttAttachCtx=function(task){
   var c=window._iaCtx;
-  if(!c||Date.now()-c.ts>45*60000)return;
-  if(pfAttMerge(task,c.metas))lsSave();
+  if(!c||Date.now()-c.ts>15*60000)return;
+  if(pfAttMerge(task,c.metas)){lsSave();if(typeof pfDriveFlush==='function')pfDriveFlush();}
 };
 function pfAttIcon(a){return /^image\//.test(a.type)?'🖼️':/pdf/.test(a.type)?'📄':'📎';}
 function pfAttSize(n){return n>=1048576?(n/1048576).toFixed(1)+' Mo':Math.max(1,Math.round(n/1024))+' Ko';}
@@ -6393,7 +6438,7 @@ window.pfAttRender=function(){
     row.style.cssText='display:flex;align-items:center;gap:8px;margin-bottom:5px;padding:7px 9px;background:var(--blbg);border:1.5px solid var(--blb);border-radius:9px;font-size:13px;font-weight:700;color:var(--tx);';
     var nm=document.createElement('span');
     nm.style.cssText='flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer;';
-    nm.textContent=pfAttIcon(a)+' '+a.name;nm.onclick=function(){pfAttOpen(a.id);};
+    nm.textContent=pfAttIcon(a)+' '+a.name+(a.drive?' ☁️':'');nm.onclick=function(){pfAttOpen(a.id);};
     var sz=document.createElement('span');sz.style.cssText='font-size:11px;font-weight:600;color:var(--tx3);';sz.textContent=pfAttSize(a.size||0);
     var del=document.createElement('button');del.type='button';del.textContent='✕';
     del.style.cssText='background:none;border:none;font-size:14px;cursor:pointer;color:var(--tx3);padding:2px 4px;';
@@ -6407,7 +6452,11 @@ window.pfAttRender=function(){
 };
 window.pfAttOpen=function(id){
   pfAttGet(id).then(function(rec){
-    if(!rec||!rec.blob){toast('⚠️ Document introuvable sur cet appareil');return;}
+    if(!rec||!rec.blob){
+      var fa=pfAttFind(id);
+      if(fa&&fa.drive&&fa.drive.link){window.open(fa.drive.link,'_blank','noopener');return;}
+      toast('⚠️ Document introuvable sur cet appareil');return;
+    }
     var url=URL.createObjectURL(rec.blob);
     if(/^image\//.test(rec.type)){
       var ov=document.createElement('div');
@@ -6428,10 +6477,130 @@ window.pfAttAddFromInput=function(inp){
   var t=S.tasks.find(function(x){return x.id===_editTaskId;});
   if(!t){toast('💾 Enregistre d’abord la tâche, puis ajoute le document');return;}
   pfAttStore(files.map(function(x){return {blob:x,name:x.name,type:x.type};})).then(function(m){
-    pfAttMerge(t,m);lsSave();pfAttRender();renderTasks();
+    pfAttMerge(t,m);lsSave();pfAttRender();renderTasks();pfDriveFlush();
     toast('📎 '+m.length+' document'+(m.length>1?'s':'')+' joint'+(m.length>1?'s':''));
   }).catch(function(){toast('⚠️ Impossible d’enregistrer le document');});
 };
+
+
+/* ══ PIÈCES JOINTES : copie sur Google Drive + rattachement à l'événement Google Agenda ══
+   → le document est accessible depuis tous les appareils (téléphone, PC…). */
+function pfAttFind(id){
+  for(var i=0;i<S.tasks.length;i++){var l=S.tasks[i].att||[];for(var j=0;j<l.length;j++)if(l[j].id===id)return l[j];}
+  return null;
+}
+function pfAttFromGcal(t,rawEv){
+  var list=(rawEv&&rawEv.attachments)||[],ch=false;
+  list.forEach(function(a){
+    if(!a||!a.fileUrl)return;
+    t.att=t.att||[];
+    var fid=a.fileId||'';
+    if(t.att.some(function(x){return x.drive&&((fid&&x.drive.id===fid)||x.drive.link===a.fileUrl);}))return;
+    t.att.push({id:'drv_'+(fid||String(a.fileUrl).slice(-24)),name:a.title||'Document',type:a.mimeType||'application/octet-stream',size:0,drive:{id:fid,link:a.fileUrl}});
+    ch=true;
+  });
+  return ch;
+}
+function pfDriveToken(){
+  return new Promise(function(res){
+    var t=localStorage.getItem('pfy_drv_token'),exp=+localStorage.getItem('pfy_drv_exp')||0;
+    if(t&&Date.now()<exp){res(t);return;}
+    try{
+      var c=google.accounts.oauth2.initTokenClient({
+        client_id:CLIENT_ID,scope:'https://www.googleapis.com/auth/drive.file',
+        login_hint:(fbUser&&fbUser.email)||undefined,
+        callback:function(r){
+          if(r&&r.access_token&&!r.error){localStorage.setItem('pfy_drv_token',r.access_token);localStorage.setItem('pfy_drv_exp',String(Date.now()+3300000));res(r.access_token);}
+          else res(null);
+        },
+        error_callback:function(){res(null);}
+      });
+      c.requestAccessToken({prompt:''});
+    }catch(e){res(null);}
+  });
+}
+async function pfDriveFolder(tok){
+  var cached=localStorage.getItem('pfy_drv_folder');if(cached)return cached;
+  var name='Planify – pièces jointes';
+  try{
+    var q=encodeURIComponent("name='"+name+"' and mimeType='application/vnd.google-apps.folder' and trashed=false");
+    var r=await fetch('https://www.googleapis.com/drive/v3/files?q='+q+'&fields=files(id)',{headers:{Authorization:'Bearer '+tok}});
+    if(r.ok){var d=await r.json();if(d.files&&d.files[0]){localStorage.setItem('pfy_drv_folder',d.files[0].id);return d.files[0].id;}}
+    var c=await fetch('https://www.googleapis.com/drive/v3/files?fields=id',{method:'POST',headers:{Authorization:'Bearer '+tok,'Content-Type':'application/json'},body:JSON.stringify({name:name,mimeType:'application/vnd.google-apps.folder'})});
+    if(c.ok){var cd=await c.json();if(cd.id){localStorage.setItem('pfy_drv_folder',cd.id);return cd.id;}}
+  }catch(e){}
+  return null;
+}
+async function pfDriveUpload(tok,blob,name,type,folder){
+  var boundary='pfy'+Date.now().toString(36);
+  var metaJ={name:name,mimeType:type||'application/octet-stream'};
+  if(folder)metaJ.parents=[folder];
+  var body=new Blob(['--'+boundary+'\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n'+JSON.stringify(metaJ)+'\r\n--'+boundary+'\r\nContent-Type: '+(type||'application/octet-stream')+'\r\n\r\n',blob,'\r\n--'+boundary+'--']);
+  var r=await fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,webViewLink',{method:'POST',headers:{Authorization:'Bearer '+tok,'Content-Type':'multipart/related; boundary='+boundary},body:body});
+  if(!r.ok)return {status:r.status};
+  var d=await r.json();d.status=200;return d;
+}
+var _pfDrvBusy=false,_pfDrvArmed=false,_pfDrvArmedOnce=false;
+function pfDriveArm(){
+  if(_pfDrvArmed||_pfDrvArmedOnce)return;
+  _pfDrvArmed=_pfDrvArmedOnce=true;
+  toast('☁️ Touche l’écran pour autoriser Google Drive (pièces jointes)');
+  var h=function(){document.removeEventListener('pointerup',h,true);_pfDrvArmed=false;pfDriveFlush(true);};
+  document.addEventListener('pointerup',h,true);
+}
+async function pfDriveFlush(fromGesture){
+  if(_pfDrvBusy||!token)return;
+  var todo=[];
+  S.tasks.forEach(function(t){(t.att||[]).forEach(function(a){if(!a.drive&&a.id&&a.id.indexOf('att_')===0&&!todo.some(function(x){return x.id===a.id;}))todo.push(a);});});
+  if(!todo.length){pfAttPushGcal();return;}
+  _pfDrvBusy=true;
+  try{
+    var tok=await pfDriveToken();
+    if(!tok){_pfDrvBusy=false;if(!fromGesture)pfDriveArm();return;}
+    var folder=await pfDriveFolder(tok),done=0;
+    for(var i=0;i<todo.length;i++){
+      var a=todo[i],rec=null;
+      try{rec=await pfAttGet(a.id);}catch(e){}
+      if(!rec||!rec.blob)continue;
+      var r=await pfDriveUpload(tok,rec.blob,a.name,a.type,folder);
+      if(r&&r.id){
+        var link=r.webViewLink||('https://drive.google.com/file/d/'+r.id+'/view');
+        S.tasks.forEach(function(t){(t.att||[]).forEach(function(x){if(x.id===a.id)x.drive={id:r.id,link:link};});});
+        done++;
+      } else if(r&&(r.status===401||r.status===403)){
+        localStorage.removeItem('pfy_drv_token');localStorage.removeItem('pfy_drv_exp');
+        if(r.status===403)toast('⚠️ Google Drive refusé : active l’API Drive pour ce projet Google Cloud');
+        break;
+      }
+    }
+    if(done){lsSave();try{renderTasks();pfAttRender();}catch(e){}toast('☁️ '+done+' document'+(done>1?'s':'')+' enregistré'+(done>1?'s':'')+' sur Google Drive');}
+  }catch(e){console.warn('Drive flush',e);}
+  _pfDrvBusy=false;
+  pfAttPushGcal();
+}
+var _pfAttGcalBusy=false;
+async function pfAttPushGcal(){
+  if(!token||_pfAttGcalBusy)return;
+  _pfAttGcalBusy=true;
+  try{
+    var tasks=S.tasks.filter(function(t){return t&&t.id&&!isAuxTaskId(t.id)&&(t.att||[]).some(function(a){return a.drive&&a.drive.id;});});
+    for(var i=0;i<tasks.length;i++){
+      var t=tasks[i];
+      var ev=gcal.find(function(e){return e.id===t.id;})||(t.gcalId?gcal.find(function(e){return e.id===t.gcalId;}):null),evId=ev?ev.id:null;
+      if(!ev){var inst=gcal.find(function(e){return e.recurringEventId===t.id;});if(inst){evId=t.id;ev={attachments:inst.attachments||[],calendarId:inst.calendarId};}}
+      if(!ev||ev.readOnly)continue;
+      var have=ev.attachments||[];
+      var miss=t.att.filter(function(a){return a.drive&&a.drive.id&&!have.some(function(h){return h.fileId===a.drive.id||h.fileUrl===a.drive.link;});});
+      if(!miss.length)continue;
+      var all=have.map(function(h){return {fileUrl:h.fileUrl,fileId:h.fileId,title:h.title,mimeType:h.mimeType};}).concat(miss.map(function(a){return {fileUrl:a.drive.link,fileId:a.drive.id,title:a.name,mimeType:a.type};}));
+      try{
+        await calFetch('PATCH','/calendars/'+encodeURIComponent(ev.calendarId||'primary')+'/events/'+evId+'?supportsAttachments=true',{attachments:all});
+        ev.attachments=all;
+      }catch(e){console.warn('Attachments GCal',e);}
+    }
+  }catch(e){}
+  _pfAttGcalBusy=false;
+}
 
 /* ══ DICTÉE VOCALE — clic pour démarrer, clic pour arrêter ══ */
 (function(){
@@ -7773,7 +7942,7 @@ function addShopItem(text){
 
     /* Conserver les documents pour les joindre aux tâches/RDV créés */
     var _att=_images.map(function(i){return {blob:i.blob,name:i.name,type:i.mediaType};}).concat(window._iaExtraAtt||[]);window._iaExtraAtt=[];
-    if(_att.length)pfAttStore(_att).then(function(m){window._iaCtx={metas:m,ts:Date.now()};}).catch(function(){});
+    if(_att.length){if(token&&typeof pfDriveToken==='function')pfDriveToken();pfAttStore(_att).then(function(m){window._iaCtx={metas:m,ts:Date.now()};}).catch(function(){});}else{window._iaCtx=null;}
 
     /* Réinitialiser inputs */
     _images=[];
@@ -7815,7 +7984,7 @@ function addShopItem(text){
 
   /* ── Choix automatique du modèle (jamais de nom figé) ── */
   var _MODEL_PREF={
-    gemini:[/^gemini-[\d.]+-flash$/,/^gemini-[\d.]+-flash-lite$/,/^gemini-flash-latest$/,/^gemini-flash-lite-latest$/],
+    gemini:[/^gemini-[\d.]+-flash$/,/^gemini-[\d.]+-flash-lite$/,/^gemini-[\d.]+-flash-preview(-[\w.]+)?$/,/^gemini-flash-latest$/,/^gemini-flash-lite-latest$/],
     groq:[/gpt-oss-120b/,/qwen/,/llama-3\.3-70b/,/llama/]
   };
   function iaVer(id){return ((id.match(/\d+(\.\d+)*/)||['0'])[0]).split('.').map(Number);}
@@ -7823,7 +7992,7 @@ function addShopItem(text){
   async function iaResolveModel(kind,key,force,exclude,temp){
     var ck='planify_model_'+kind,now=Date.now(),cached=null;
     try{cached=JSON.parse(localStorage.getItem(ck)||'null');}catch(e){}
-    if(cached&&!force&&now-cached.t<12*3600e3&&cached.k===key.slice(-6))return cached.id;
+    if(cached&&!force&&now-cached.t<6*3600e3&&cached.k===key.slice(-6))return cached.id;
     var ids=[];
     try{
       if(kind==='gemini'){
@@ -8042,7 +8211,7 @@ function addShopItem(text){
     var wv=wIn?wIn.value.trim().replace(/\/+$/,''):'';
     if(wv){
       if(!/^https:\/\//.test(wv)){alert('L\'adresse doit commencer par https://');return;}
-      localStorage.setItem('planify_worker_url',wv);
+      localStorage.setItem('planify_worker_url',wv);localStorage.setItem('planify_cfg_ts',String(Date.now()));if(window.pfCfgPush)pfCfgPush().catch(function(){});
       var m0=document.getElementById('ia-apikey-modal');if(m0)m0.style.display='none';
       iaUpdateProviderUI(_iaProvider);iaInit();return;
     }
@@ -8056,9 +8225,52 @@ function addShopItem(text){
       if(key.length<5){alert('Clé invalide.');return;}
     }
     iaSetKeyVal(cfg,key);
+    localStorage.setItem('planify_cfg_ts',String(Date.now()));if(window.pfCfgPush)pfCfgPush().catch(function(){});
     var modal=document.getElementById('ia-apikey-modal');
     if(modal)modal.style.display='none';
     iaUpdateProviderUI(_iaProvider);
+  };
+  /* ── Synchro des clés IA entre appareils : un événement privé « configuration » dans Google Agenda ── */
+  var _cfgEvId=null,_cfgBusy=false;
+  var CFG_KEYS=[['planify_groq_key','planify_k_groq'],['planify_gemini_key','planify_k_gemini'],['planify_glm_key','planify_k_glm'],['planify_worker_url','planify_k_worker']];
+  async function pfCfgFind(){
+    var q=new URLSearchParams({privateExtendedProperty:'planify_cfg=1',singleEvents:'true',maxResults:'5'});
+    var d=await calFetch('GET','/calendars/primary/events?'+q);
+    var it=((d&&d.items)||[]).filter(function(e){return e.status!=='cancelled';});
+    return it[0]||null;
+  }
+  window.pfCfgPush=async function(){
+    if(!token)return;
+    var priv={planify_cfg:'1',planify_cfg_ts:String(+localStorage.getItem('planify_cfg_ts')||Date.now())};
+    CFG_KEYS.forEach(function(p){var v=localStorage.getItem(p[0])||'';if(v)priv[p[1]]=v;});
+    var body={summary:'⚙️ Planify – configuration (ne pas supprimer)',start:{date:'2099-12-31'},end:{date:'2100-01-01'},
+      transparency:'transparent',visibility:'private',reminders:{useDefault:false,overrides:[]},extendedProperties:{private:priv}};
+    var ev=_cfgEvId?{id:_cfgEvId}:await pfCfgFind();
+    if(ev&&ev.id){_cfgEvId=ev.id;await calFetch('PATCH','/calendars/primary/events/'+ev.id,body);}
+    else{var r=await calFetch('POST','/calendars/primary/events',body);if(r&&r.id)_cfgEvId=r.id;}
+  };
+  window.pfCfgPull=async function(){
+    if(!token||_cfgBusy)return;
+    _cfgBusy=true;var needPush=false;
+    try{
+      var ev=await pfCfgFind();
+      var hasLocal=CFG_KEYS.some(function(p){return !!localStorage.getItem(p[0]);});
+      if(!ev){needPush=hasLocal;}
+      else{
+        _cfgEvId=ev.id;
+        var priv=(ev.extendedProperties&&ev.extendedProperties.private)||{};
+        var rts=+priv.planify_cfg_ts||0,lts=+localStorage.getItem('planify_cfg_ts')||0,changed=false;
+        CFG_KEYS.forEach(function(p){
+          var remote=priv[p[1]],local=localStorage.getItem(p[0])||'';
+          if(remote&&remote!==local&&(!local||rts>lts)){localStorage.setItem(p[0],remote);changed=true;}
+          else if(local&&!remote)needPush=true;
+        });
+        if(lts>rts)needPush=true;
+        if(changed){localStorage.setItem('planify_cfg_ts',String(rts||Date.now()));iaRestoreModelSelect();toast('🔑 Clés IA récupérées depuis ton compte Google');}
+      }
+    }catch(e){console.warn('Config sync',e);}
+    _cfgBusy=false;
+    if(needPush){try{await pfCfgPush();}catch(e){}}
   };
   function iaUpdateModelBadge(){}
   /* Vérifier si clé déjà présente au chargement */
