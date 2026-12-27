@@ -3095,6 +3095,8 @@ async function calFetch(method,path,body,_retries){
   return new Promise(function(resolve){
     _gcalQueue.push(async function(){
       var url='https://www.googleapis.com/calendar/v3'+path;
+      /* Heures renvoyées dans le fuseau de l'appareil (sinon : fuseau de l'agenda) */
+      if(method==='GET'&&path.indexOf('/events')>-1)url+=(url.indexOf('?')>-1?'&':'?')+'timeZone='+encodeURIComponent(Intl.DateTimeFormat().resolvedOptions().timeZone);
       var opts={method:method,headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'}};
       if(body)opts.body=JSON.stringify(body);
       try{
