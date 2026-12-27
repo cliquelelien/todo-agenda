@@ -3089,14 +3089,20 @@ function _gcalDequeue(){
   }
 }
 
+/* Heure « fixe » : chaque événement s'affiche à l'heure du fuseau où il a été saisi */
+function keepWallClock(ev){
+  [ev&&ev.start,ev&&ev.end].forEach(function(x){
+    if(!x||!x.dateTime||!x.timeZone)return;
+    try{x.dateTime=new Date(x.dateTime).toLocaleString('sv-SE',{timeZone:x.timeZone}).replace(' ','T');}catch(e){}
+  });
+}
+
 async function calFetch(method,path,body,_retries){
   if(!token)return null;
   _retries=_retries||0;
   return new Promise(function(resolve){
     _gcalQueue.push(async function(){
       var url='https://www.googleapis.com/calendar/v3'+path;
-      /* Heures renvoyées dans le fuseau de l'appareil (sinon : fuseau de l'agenda) */
-      if(method==='GET'&&path.indexOf('/events')>-1)url+=(url.indexOf('?')>-1?'&':'?')+'timeZone='+encodeURIComponent(Intl.DateTimeFormat().resolvedOptions().timeZone);
       var opts={method:method,headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'}};
       if(body)opts.body=JSON.stringify(body);
       try{
@@ -3144,7 +3150,9 @@ async function calFetch(method,path,body,_retries){
           resolve(null);return;
         }
         if(r.status===204){resolve({});return;}
-        resolve(await r.json());
+        var json=await r.json();
+        if(method==='GET'&&path.indexOf('/events')>-1)(json.items||[json]).forEach(keepWallClock);
+        resolve(json);
       }catch(e){resolve(null);}
     });
     _gcalDequeue();
